@@ -18,14 +18,44 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+SECRET_COOKIES_PATH = "/etc/secrets/cookies.txt"
+
 
 class ExtractRequest(BaseModel):
     url: str
 
 
+def prepare_cookies_file(tmp_dir: str) -> str | None:
+    """Salin cookies ke folder sementara yang writable agar yt-dlp tidak error read-only."""
+    target = os.path.join(tmp_dir, "cookies.txt")
+
+    if os.path.exists(SECRET_COOKIES_PATH) and os.path.getsize(SECRET_COOKIES_PATH) > 0:
+        shutil.copyfile(SECRET_COOKIES_PATH, target)
+        return target
+
+    env_cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    if env_cookies:
+        cleaned = env_cookies.replace("\\n", "\n").replace("\r\n", "\n")
+        with open(target, "w", encoding="utf-8", newline="\n") as f:
+            f.write(cleaned + "\n")
+        return target
+
+    return None
+
+
+def has_cookies() -> bool:
+    if os.path.exists(SECRET_COOKIES_PATH) and os.path.getsize(SECRET_COOKIES_PATH) > 0:
+        return True
+    return bool(os.environ.get("YOUTUBE_COOKIES", "").strip())
+
+
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "Majelis Qalam YouTube Worker"}
+    return {
+        "status": "ok",
+        "service": "Majelis Qalam YouTube Worker",
+        "cookiesConfigured": has_cookies(),
+    }
 
 
 @app.post("/extract-audio")
@@ -40,11 +70,15 @@ def extract_audio(req: ExtractRequest):
     tmp_dir = tempfile.mkdtemp(prefix="mq_yt_")
     output_template = os.path.join(tmp_dir, "audio.%(ext)s")
     mp3_path = os.path.join(tmp_dir, "audio.mp3")
+    cookies_path = prepare_cookies_file(tmp_dir)
 
     cmd = [
         "yt-dlp",
+        "--force-ipv4",
         "--no-playlist",
         "--no-warnings",
+        "--js-runtimes",
+        "deno",
         "-f",
         "bestaudio/best",
         "--extract-audio",
@@ -54,8 +88,13 @@ def extract_audio(req: ExtractRequest):
         "ffmpeg:-ac 1 -ar 16000 -b:a 48k",
         "-o",
         output_template,
-        url,
     ]
+
+    if cookies_path:
+        cmd.extend(["--cookies", cookies_path])
+        cmd.extend(["--extractor-args", "youtube:player_client=tv_samsung,web_embedded,web"])
+
+    cmd.append(url)
 
     try:
         result = subprocess.run(
@@ -66,10 +105,10 @@ def extract_audio(req: ExtractRequest):
         )
         if result.returncode != 0 or not os.path.exists(mp3_path):
             shutil.rmtree(tmp_dir, ignore_errors=True)
-            err_tail = (result.stderr or result.stdout or "").strip()[-280:]
+            err_tail = (result.stderr or result.stdout or "").strip()[-320:]
             raise HTTPException(
                 status_code=502,
-                detail=f"Gagal menarik audio YouTube. {err_tail or 'Coba link lain atau gunakan Tangkap Audio Tab di Chrome.'}",
+                detail=f"Gagal menarik audio YouTube. {err_tail or 'Coba perbarui cookies.txt di Render.'}",
             )
 
         return FileResponse(
